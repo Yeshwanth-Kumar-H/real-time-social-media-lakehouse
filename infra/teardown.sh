@@ -31,6 +31,19 @@ else
   echo "  -> No running instances found."
 fi
 
+# 1b. Disassociate and Release Elastic IP
+echo "1b. Releasing Static Elastic IP tagged Name=${PROJECT_NAME}-eip..."
+EIP_ALLOCS=$(aws ec2 describe-addresses \
+  --filters "Name=tag:Name,Values=${PROJECT_NAME}-eip" \
+  --region "${AWS_REGION}" \
+  --query 'Addresses[*].AllocationId' \
+  --output text 2>/dev/null || true)
+
+for ALLOC in ${EIP_ALLOCS}; do
+  aws ec2 release-address --allocation-id "${ALLOC}" --region "${AWS_REGION}" 2>/dev/null || true
+  echo "  -> Released Elastic IP Allocation: ${ALLOC}"
+done
+
 # 2. Delete IAM Role, Scoped Policy, and Instance Profile
 echo "2. Cleaning up IAM Instance Profile, Custom Policy, and Role..."
 PROFILE_NAME="${PROJECT_NAME}-ec2-profile"

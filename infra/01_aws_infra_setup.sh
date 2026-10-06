@@ -267,19 +267,36 @@ INSTANCE_ID=$(aws ec2 run-instances \
 rm -f "${USER_DATA_FILE}"
 
 echo "=================================================================="
-echo " Provisioning Complete!"
-echo " Instance ID: ${INSTANCE_ID}"
-echo " Waiting for Public IP assignment..."
+echo " Instance Launched: ${INSTANCE_ID}"
+echo " Waiting for instance to enter 'running' state..."
 echo "=================================================================="
 
 aws ec2 wait instance-running --instance-ids "${INSTANCE_ID}" --region "${AWS_REGION}"
-PUBLIC_IP=$(aws ec2 describe-instances \
-  --instance-ids "${INSTANCE_ID}" \
+
+# ------------------------------------------------------------------------------
+# Step 8: Allocate & Associate Static Elastic IP (For Kafka Advertised Listener)
+# ------------------------------------------------------------------------------
+echo "[8/8] Allocating and Associating Static AWS Elastic IP..."
+ALLOCATION_ID=$(aws ec2 allocate-address \
+  --domain vpc \
+  --tag-specifications "ResourceType=elastic-ip,Tags=[{Key=Name,Value=${PROJECT_NAME}-eip}]" \
   --region "${AWS_REGION}" \
-  --query 'Reservations[0].Instances[0].PublicIpAddress' \
+  --query 'AllocationId' \
+  --output text)
+
+aws ec2 associate-address \
+  --instance-id "${INSTANCE_ID}" \
+  --allocation-id "${ALLOCATION_ID}" \
+  --region "${AWS_REGION}" > /dev/null
+
+ELASTIC_IP=$(aws ec2 describe-addresses \
+  --allocation-ids "${ALLOCATION_ID}" \
+  --region "${AWS_REGION}" \
+  --query 'Addresses[0].PublicIp' \
   --output text)
 
 echo ""
-echo ">>> EC2 Node is RUNNING at Public IP: ${PUBLIC_IP} <<<"
-echo "Connect with: ssh -i path/to/${KEY_NAME}.pem ec2-user@${PUBLIC_IP}"
+echo ">>> EC2 Node is RUNNING with Permanent Elastic IP: ${ELASTIC_IP} (${ALLOCATION_ID}) <<<"
+echo "Connect with: ssh -i path/to/${KEY_NAME}.pem ec2-user@${ELASTIC_IP}"
 echo ""
+

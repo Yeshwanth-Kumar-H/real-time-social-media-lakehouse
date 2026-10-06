@@ -35,7 +35,7 @@ This project was built to gain practical, hands-on experience building an end-to
 - **Apache Kafka (Stream Ingestion):** Real-time distributed event broker configured with dynamic 3-way topic partitioning (`social-media-posts`) and dual internal/external listeners via Kubernetes NodePort `30094`.
 - **Apache Spark / PySpark (Stream Processing):** Structured Streaming micro-batching (`AvailableNow`), explicit JSON schema parsing, computed engagement metrics, and 10-minute event-time watermarking for bounded state memory.
 - **Delta Lake (Lakehouse Storage):** Medallion architecture (Bronze ➔ Silver ➔ Gold), ACID transactions, stateful deduplication, schema evolution (`mergeSchema`), and idempotent table overwrites (`overwriteSchema`).
-- **AWS & Kubernetes (Infrastructure):** Containerized Kafka broker on Amazon EC2 (Amazon Linux 2023) with Minikube, least-privilege IAM roles, and automated service recovery scripts.
+- **AWS & Kubernetes (Infrastructure):** Containerized Kafka broker on Amazon EC2 (Amazon Linux 2023) bound to a static **AWS Elastic IP**, with Minikube, least-privilege IAM roles, and automated service recovery scripts.
 - **Databricks Lakehouse & SQL (Analytics & BI):** Serverless compute, Unity Catalog Volume checkpointing, Databricks SQL data modeling, and a real-time Lakeview executive dashboard.
 - **Python & Shell (Tooling):** Streaming replay generator (`kafka-python`) with dynamic UTC timestamps, Bash automation, and Git version control.
 
@@ -45,7 +45,7 @@ This project was built to gain practical, hands-on experience building an end-to
 
 ```mermaid
 flowchart TD
-    subgraph AWS ["AWS Infrastructure (EC2)"]
+    subgraph AWS ["AWS Infrastructure (EC2 + Elastic IP)"]
         PROD["Python Event Stream Producer<br/>(Dynamic Timestamps & Sentiment)"]
         KAFKA["Apache Kafka & Zookeeper<br/>(Topic: 'social-media-posts', 3 Partitions)"]
         PROD -->|"JSON Stream"| KAFKA
@@ -87,14 +87,14 @@ flowchart TD
 
 ## 5. Technical Learnings & Challenges Solved
 
-### 1. External Kafka Connectivity via NodePort
-- **Challenge:** Databricks runs on cloud serverless compute and needs to connect to the Kafka broker hosted inside a Minikube Kubernetes cluster on an EC2 instance. By default, Kafka advertises its internal cluster IP which external clients cannot reach.
-- **Solution:** Configured Kafka listeners with dual advertised configurations:
+### 1. External Kafka Connectivity via Static Elastic IP & NodePort
+- **Challenge:** Databricks runs on cloud serverless compute and needs to connect to the Kafka broker hosted inside a Minikube Kubernetes cluster on an EC2 instance. By default, Kafka advertises its internal cluster IP which external clients cannot reach, and standard EC2 public IPs change across stop/start cycles.
+- **Solution:** Bound a static **AWS Elastic IP** to the EC2 instance and configured Kafka listeners with dual advertised configurations:
   ```yaml
   KAFKA_LISTENERS: "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094"
-  KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-service:9092,EXTERNAL://<EC2_PUBLIC_IP>:30094"
+  KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-service:9092,EXTERNAL://<EC2_ELASTIC_IP>:30094"
   ```
-  This allowed local cluster pods to communicate internally while enabling Databricks PySpark jobs to stream from the public NodePort `30094`.
+  This allowed local cluster pods to communicate internally while enabling Databricks PySpark jobs to stream reliably from the permanent Elastic IP on NodePort `30094`.
 
 ### 2. State Store Memory Management with Watermarks
 - **Challenge:** Using `.dropDuplicates(["event_id"])` in Spark Structured Streaming without an event-time watermark forces Spark's state store (RocksDB) to remember every single processed ID forever, eventually causing executor Out-Of-Memory (OOM) errors.
