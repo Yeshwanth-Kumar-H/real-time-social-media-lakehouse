@@ -14,30 +14,30 @@ A hands-on data engineering project exploring real-time streaming ingestion, tra
 
 During major national events such as elections, public social media activity surges rapidly. Ingesting and analyzing these discussions in real time requires a distributed streaming architecture rather than traditional daily batch jobs.
 
-This project was built to gain practical, hands-on experience building an end-to-end streaming data pipeline. It simulates a live stream of social media posts discussing the **2025 Philippine Elections**, ingests them through Apache Kafka, processes them using PySpark Structured Streaming, stores them in a Delta Lake Medallion architecture (Bronze ➔ Silver ➔ Gold), and surfaces real-time metrics in a Databricks Lakeview dashboard.
+This is an MSc Big Data Analytics student project built to get hands-on practice with real-time data streaming. It simulates a live stream of social media posts discussing the **2025 Philippine Elections**, sends them through Apache Kafka, cleans and processes them with PySpark Structured Streaming on Databricks, saves them in three Delta tables (Bronze ➔ Silver ➔ Gold), and shows live results on a Databricks dashboard.
 
-### Key Project Metrics & Highlights:
-- **Streaming Volume:** Processed **640,000+ election posts** and analyzed **27.9M+ engagement points** in real time.
-- **Top Trending Topics:** Detected leading election hashtags dynamically, led by **`#halalan2025`** (439,000+ posts) and **`#eleksyon2025`**.
-- **Distributed Ingestion:** Streamed across Kafka partitions with dynamic UTC timestamps and sentiment estimation.
-- **Medallion Architecture:** Built 3 progressive Delta Lake tables with watermarking, stateful deduplication, and business aggregations.
+### Key Highlights:
+- **Stream Volume:** Processed **640,000+ simulated election posts** and **27.9M+ engagement points**.
+- **Top Trending Topics:** Tracked trending hashtags in real time, led by **`#halalan2025`** (439,000+ posts) and **`#eleksyon2025`**.
+- **Kafka Partitioning:** Split incoming events across 3 partitions with UTC timestamps and sentiment scores.
+- **3-Layer Delta Tables:** Built Bronze, Silver, and Gold tables to store raw data, clean/deduplicate records, and calculate summary counts.
 
 ---
 
-### 📊 Live Executive Dashboard (Databricks Lakeview)
+### 📊 Databricks Dashboard
 
 ![Real-Time Philippine Election Social Media Intelligence Dashboard](assets/databricks_dashboard.png)
 
 ---
 
-## 2. Core Technologies & Engineering Focus
+## 2. Tools Used
 
-- **Apache Kafka (Stream Ingestion):** Real-time distributed event broker configured with dynamic 3-way topic partitioning (`social-media-posts`) and dual internal/external listeners via Kubernetes NodePort `30094`.
-- **Apache Spark / PySpark (Stream Processing):** Structured Streaming micro-batching (`AvailableNow`), explicit JSON schema parsing, computed engagement metrics, and 10-minute event-time watermarking for bounded state memory.
-- **Delta Lake (Lakehouse Storage):** Medallion architecture (Bronze ➔ Silver ➔ Gold), ACID transactions, stateful deduplication, schema evolution (`mergeSchema`), and idempotent table overwrites (`overwriteSchema`).
-- **AWS & Kubernetes (Infrastructure):** Containerized Kafka broker on Amazon EC2 (Amazon Linux 2023) bound to a static **AWS Elastic IP**, with Minikube, least-privilege IAM roles, and automated service recovery scripts.
-- **Databricks Lakehouse & SQL (Analytics & BI):** Serverless compute, Unity Catalog Volume checkpointing, Databricks SQL data modeling, and a real-time Lakeview executive dashboard.
-- **Python & Shell (Tooling):** Streaming replay generator (`kafka-python`) with dynamic UTC timestamps, Bash automation, and Git version control.
+- **Apache Kafka:** Receives and buffers live JSON posts (`social-media-posts` topic, 3 partitions) using internal and external listeners via NodePort `30094`.
+- **Apache Spark / PySpark:** Reads Kafka in micro-batches (`AvailableNow`), parses JSON columns, computes engagement scores, and uses a 10-minute watermark when removing duplicates.
+- **Delta Lake (Bronze ➔ Silver ➔ Gold):** Stores raw posts in Bronze, cleaned posts in Silver, and hashtag/user totals in Gold.
+- **AWS EC2 & Kubernetes:** Runs Kafka and Zookeeper inside Docker containers using Minikube on an Amazon EC2 Linux server with a static Elastic IP.
+- **Databricks & SQL:** Runs serverless PySpark notebooks, stores streaming checkpoints in a Unity Catalog Volume, and powers the live dashboard.
+- **Python & Shell Scripts:** Python script (`kafka-python`) for streaming posts plus helper shell scripts to restart the stream on EC2.
 
 ---
 
@@ -85,20 +85,20 @@ flowchart TD
 
 ---
 
-## 5. Technical Learnings & Challenges Solved
+## 5. What I Learned & Challenges Solved
 
-### 1. External Kafka Connectivity via Static Elastic IP & NodePort
-- **Challenge:** Databricks runs on cloud serverless compute and needs to connect to the Kafka broker hosted inside a Minikube Kubernetes cluster on an EC2 instance. By default, Kafka advertises its internal cluster IP which external clients cannot reach, and standard EC2 public IPs change across stop/start cycles.
-- **Solution:** Bound a static **AWS Elastic IP** to the EC2 instance and configured Kafka listeners with dual advertised configurations:
+### 1. Connecting Databricks to Kafka Inside Kubernetes
+- **Challenge:** Databricks runs in the cloud and needs to connect to Kafka running inside Minikube on EC2. By default, Kafka only shares its internal cluster address, and normal EC2 public IPs change after a restart.
+- **What I Did:** Attached a static **AWS Elastic IP** to EC2 and set up two Kafka listeners:
   ```yaml
   KAFKA_LISTENERS: "INTERNAL://0.0.0.0:9092,EXTERNAL://0.0.0.0:9094"
   KAFKA_ADVERTISED_LISTENERS: "INTERNAL://kafka-service:9092,EXTERNAL://<EC2_ELASTIC_IP>:30094"
   ```
-  This allowed local cluster pods to communicate internally while enabling Databricks PySpark jobs to stream reliably from the permanent Elastic IP on NodePort `30094`.
+  This kept local pods talking on `9092` while allowing Databricks to read from NodePort `30094`.
 
-### 2. State Store Memory Management with Watermarks
-- **Challenge:** Using `.dropDuplicates(["event_id"])` in Spark Structured Streaming without an event-time watermark forces Spark's state store (RocksDB) to remember every single processed ID forever, eventually causing executor Out-Of-Memory (OOM) errors.
-- **Solution:** Defined an event-time watermark before deduplication:
+### 2. Avoiding Memory Errors When Removing Duplicates
+- **Challenge:** Using `.dropDuplicates(["event_id"])` on a stream forces Spark to remember every ID it has ever seen in memory, which can eventually cause Out-Of-Memory (OOM) errors.
+- **What I Did:** Added a 10-minute watermark before removing duplicates so Spark clears old IDs safely:
   ```python
   deduped_silver_df = (
       valid_events_df
@@ -106,15 +106,14 @@ flowchart TD
       .dropDuplicates(["event_id", "event_timestamp"])
   )
   ```
-  This allows Spark to safely drop state for events older than 10 minutes, keeping memory usage bounded and predictable.
 
-### 3. Handling Corrupted Records (Dead-Letter Queue)
-- **Challenge:** Real-world streaming data often contains malformed JSON or invalid types that can abort streaming queries if not handled.
-- **Solution:** Evaluated the parsed JSON struct with `data.isNull`. Valid records proceed downstream to the Silver table, while malformed records are routed to a quarantine table (`quarantine_corrupt_events`) with an error timestamp for later inspection.
+### 3. Handling Broken JSON Records
+- **Challenge:** If a message has invalid JSON, a streaming job can fail unless bad records are separated.
+- **What I Did:** Checked `data.isNull` after parsing JSON. Valid posts go to the Silver table, while broken records are saved separately into `quarantine_corrupt_events` so the pipeline keeps running.
 
-### 4. Governed Checkpointing with Unity Catalog
-- **Challenge:** Modern Databricks workspaces enforce security boundaries and disable legacy root DBFS paths (`/tmp/` and `dbfs:/`).
-- **Solution:** Managed all streaming checkpoint directories inside a governed **Unity Catalog Volume**:
+### 4. Saving Streaming Checkpoints in Unity Catalog
+- **Challenge:** Databricks Free/Serverless restricts older root `/tmp/` and `dbfs:/` folders.
+- **What I Did:** Stored checkpoint folders inside a **Unity Catalog Volume**:
   ```python
   CHECKPOINT_PATH = f"/Volumes/{curr_cat}/{curr_sch}/lakehouse_checkpoints/bronze_stream"
   ```
@@ -185,6 +184,6 @@ python3 producer/producer.py
 
 ## 8. Author
 
-- **Developer:** Yeshwanth Kumar H
-- **Background:** Big Data Analytics Postgraduate Student, St. Joseph's University
+- **Name:** Yeshwanth Kumar H
+- **Course:** MSc Big Data Analytics Student, St. Joseph's University, Bengaluru
 - **GitHub:** [@Yeshwanth-Kumar-H](https://github.com/Yeshwanth-Kumar-H)
