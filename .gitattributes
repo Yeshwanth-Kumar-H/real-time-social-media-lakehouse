@@ -1,0 +1,4 @@
+infra/*.sh linguist-vendored
+kubernetes/**/*.yaml linguist-vendored
+databricks/*.py linguist-detectable=true
+producer/*.py linguist-detectable=true
