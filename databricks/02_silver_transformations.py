@@ -1,35 +1,22 @@
 # Databricks Notebook: 02_silver_transformations
-# ==============================================================================
-# Phase 4: Silver Layer Streaming Transformation & Dead-Letter Queue (DLQ)
-# 
-# Key Engineering Decisions:
-# 1. Schema Enforcement: Extracts structured fields from raw JSON payloads.
-# 2. Dead-Letter Queue (DLQ): Routes malformed/unparseable JSON into quarantine.
-# 3. Bounded State Store: Applies withWatermark BEFORE dropDuplicates so RocksDB
-#    evicts expired state rather than leaking memory indefinitely.
-# 4. Serverless Compatibility: Uses trigger(availableNow=True) with awaitTermination().
-# ==============================================================================
+# Parses raw JSON from Bronze, separates malformed rows, deduplicates, and writes Silver table.
 
 # COMMAND ----------
-# 1. Environment & Unity Catalog Volume Checkpoint Setup
 from pyspark.sql.types import (
     StructType, StructField, StringType, DoubleType,
-    LongType, BooleanType, ArrayType
+    LongType, BooleanType, ArrayType,
 )
-from pyspark.sql.functions import (
-    col, from_json, to_timestamp, when, current_timestamp
-)
+from pyspark.sql.functions import col, from_json, to_timestamp, when
 
 curr_cat = spark.catalog.currentCatalog()
 curr_sch = spark.catalog.currentDatabase()
-print(f"Active Catalog: '{curr_cat}' | Schema: '{curr_sch}'")
+print(f"Catalog: {curr_cat} | Schema: {curr_sch}")
 
 CHECKPOINT_BASE = f"/Volumes/{curr_cat}/{curr_sch}/lakehouse_checkpoints"
 CHECKPOINT_SILVER = f"{CHECKPOINT_BASE}/silver_stream"
-CHECKPOINT_DLQ = f"{CHECKPOINT_BASE}/quarantine_stream"
+CHECKPOINT_QUARANTINE = f"{CHECKPOINT_BASE}/quarantine_stream"
 
 # COMMAND ----------
-# 2. Schema Definition for Social Media Event Stream
 social_post_schema = StructType([
     StructField("event_id", StringType(), nullable=False),
     StructField("user_id", StringType(), nullable=False),
@@ -45,21 +32,13 @@ social_post_schema = StructType([
     StructField("location", StringType(), nullable=True),
     StructField("device", StringType(), nullable=True),
     StructField("timestamp", StringType(), nullable=True),
-    StructField("original_created_at", StringType(), nullable=True)
+    StructField("original_created_at", StringType(), nullable=True),
 ])
 
 # COMMAND ----------
-# 3. Read Stream from Bronze Delta Table, Cleanse, Deduplicate & Write to Silver
-bronze_stream = (
-    spark.readStream
-    .format("delta")
-    .table("bronze_social_media_raw")
-)
-
-# Parse JSON payload against explicit schema
+bronze_stream = spark.readStream.format("delta").table("bronze_social_media_raw")
 parsed_stream = bronze_stream.withColumn("data", from_json(col("raw_payload"), social_post_schema))
 
-# Valid structured records stream
 valid_events_df = (
     parsed_stream
     .filter(col("data.event_id").isNotNull())
@@ -83,18 +62,17 @@ valid_events_df = (
         col("data.device").alias("device"),
         to_timestamp(col("data.timestamp")).alias("event_timestamp"),
         col("data.original_created_at").alias("original_created_at"),
-        col("_ingest_timestamp")
+        col("_ingest_timestamp"),
     )
 )
 
-# Stateful Deduplication with 10-Minute Watermark (Bounds memory in state store)
+# Use a 10-minute watermark so Spark can drop old IDs while deduplicating
 deduped_silver_df = (
     valid_events_df
     .withWatermark("event_timestamp", "10 minutes")
     .dropDuplicates(["event_id", "event_timestamp"])
 )
 
-# Write to Silver Delta Lake table
 silver_query = (
     deduped_silver_df.writeStream
     .format("delta")
@@ -105,14 +83,29 @@ silver_query = (
     .toTable("silver_social_media_posts")
 )
 
+# Keep malformed records aside instead of crashing the stream
+quarantine_df = (
+    parsed_stream
+    .filter(col("data").isNull() | col("data.event_id").isNull())
+    .select("raw_payload", "kafka_partition", "kafka_offset", "_ingest_timestamp")
+)
+
+quarantine_query = (
+    quarantine_df.writeStream
+    .format("delta")
+    .outputMode("append")
+    .option("checkpointLocation", CHECKPOINT_QUARANTINE)
+    .trigger(availableNow=True)
+    .toTable("quarantine_corrupt_events")
+)
+
 silver_query.awaitTermination()
-print("✅ Silver Cleansing & Deduplication Complete! Data written to 'silver_social_media_posts'.")
+quarantine_query.awaitTermination()
+print("Silver transformation complete.")
 
 # COMMAND ----------
-# 4. Verify Silver Record Count
 silver_count = spark.table("silver_social_media_posts").count()
-print(f"📊 Total Cleansed Records in 'silver_social_media_posts': {silver_count:,}")
+print(f"Total rows in silver_social_media_posts: {silver_count:,}")
 
 # COMMAND ----------
-# 5. Preview Cleansed Silver Records
 display(spark.table("silver_social_media_posts").orderBy(col("event_timestamp").desc()).limit(10))

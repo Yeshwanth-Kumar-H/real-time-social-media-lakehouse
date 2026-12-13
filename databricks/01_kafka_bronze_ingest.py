@@ -1,68 +1,49 @@
 # Databricks Notebook: 01_kafka_bronze_ingest
-# ==============================================================================
-# Phase 4: Bronze Layer Streaming Ingestion
-# Ingests raw social media events from Apache Kafka into an append-only
-# Delta Lake Bronze table on Databricks Unity Catalog with fault-tolerant checkpointing.
-# ==============================================================================
+# Reads raw JSON events from Kafka and stores them in the Bronze Delta table.
 
 # COMMAND ----------
-# 1. Environment & Unity Catalog Checkpoint Setup
+import socket
 from pyspark.sql.functions import col, current_timestamp
 
-# Identify active Unity Catalog catalog and schema
 curr_cat = spark.catalog.currentCatalog()
 curr_sch = spark.catalog.currentDatabase()
-print(f"Active Catalog: '{curr_cat}' | Schema: '{curr_sch}'")
+print(f"Catalog: {curr_cat} | Schema: {curr_sch}")
 
-# Ensure governed Volume exists for stream checkpoints
 spark.sql(f"CREATE VOLUME IF NOT EXISTS {curr_cat}.{curr_sch}.lakehouse_checkpoints")
 CHECKPOINT_BASE = f"/Volumes/{curr_cat}/{curr_sch}/lakehouse_checkpoints"
 CHECKPOINT_BRONZE = f"{CHECKPOINT_BASE}/bronze_stream"
-
-print(f"✅ Governed Checkpoint Volume is ready at: {CHECKPOINT_BRONZE}")
+print(f"Checkpoint path: {CHECKPOINT_BRONZE}")
 
 # COMMAND ----------
-# 2. Network Connectivity Validation (Broker Socket Test)
-# Replace <YOUR_EC2_PUBLIC_IP> with your EC2 instance's public IPv4 address,
-# or pass it dynamically via spark.conf.set("pipeline.kafka.broker", "<IP>")
-BROKER_IP = spark.conf.get("pipeline.kafka.broker", "<YOUR_EC2_PUBLIC_IP>")
+# Check if EC2 Kafka port is reachable before starting the stream
+BROKER_IP = spark.conf.get("pipeline.kafka.broker", "<YOUR_EC2_ELASTIC_IP>")
 BROKER_PORT = 30094
 
-s = socket.socket()
-s.settimeout(5)
-res = s.connect_ex((BROKER_IP, BROKER_PORT))
-if res == 0:
-    print(f"🎉 SUCCESS! Databricks can reach Kafka broker at {BROKER_IP}:{BROKER_PORT}")
+sock = socket.socket()
+sock.settimeout(5)
+status = sock.connect_ex((BROKER_IP, BROKER_PORT))
+sock.close()
+if status == 0:
+    print(f"Connected to Kafka broker at {BROKER_IP}:{BROKER_PORT}")
 else:
-    print(f"❌ Connection failed with code {res}")
-s.close()
+    print(f"Connection failed (code {status})")
 
 # COMMAND ----------
-# 3. Stream Raw Events from Kafka into Bronze Delta Table
-# NOTE: Databricks Serverless compute enforces Trigger.AvailableNow (or Once).
-# Continuous processing triggers like trigger(processingTime="...") fail with
-# [INFINITE_STREAMING_TRIGGER_NOT_SUPPORTED]. AvailableNow micro-batches all available
-# messages efficiently and commits offsets with complete state guarantee.
-
+# Databricks Serverless requires Trigger.AvailableNow instead of continuous processingTime
 KAFKA_BOOTSTRAP_SERVERS = f"{BROKER_IP}:{BROKER_PORT}"
 KAFKA_TOPIC = "social-media-posts"
-
-print(f"📡 Connecting to Kafka Broker: {KAFKA_BOOTSTRAP_SERVERS}")
-print(f"📋 Reading Topic: {KAFKA_TOPIC}")
-print(f"💾 Checkpoint Location: {CHECKPOINT_BRONZE}")
 
 kafka_stream_df = (
     spark.readStream
     .format("kafka")
     .option("kafka.bootstrap.servers", KAFKA_BOOTSTRAP_SERVERS)
     .option("subscribe", KAFKA_TOPIC)
-    .option("startingOffsets", "earliest")          # Ingest all historical messages from stream start
-    .option("failOnDataLoss", "false")              # Protect against offset resets if pod restarts
-    .option("maxOffsetsPerTrigger", 10000)          # Bounded safety ceiling per micro-batch
+    .option("startingOffsets", "earliest")
+    .option("failOnDataLoss", "false")
+    .option("maxOffsetsPerTrigger", 10000)
     .load()
 )
 
-# Extract raw Kafka payload & append lineage audit metadata
 bronze_df = kafka_stream_df.select(
     col("key").cast("string").alias("kafka_key"),
     col("value").cast("string").alias("raw_payload"),
@@ -70,10 +51,9 @@ bronze_df = kafka_stream_df.select(
     col("partition").alias("kafka_partition"),
     col("offset").alias("kafka_offset"),
     col("timestamp").alias("kafka_event_time"),
-    current_timestamp().alias("_ingest_timestamp")
+    current_timestamp().alias("_ingest_timestamp"),
 )
 
-# Stream raw events into append-only Bronze Delta Lake table
 bronze_query = (
     bronze_df.writeStream
     .format("delta")
@@ -84,13 +64,11 @@ bronze_query = (
 )
 
 bronze_query.awaitTermination()
-print("✅ Bronze Ingestion Complete! Data safely committed to 'bronze_social_media_raw'.")
+print("Bronze ingestion complete.")
 
 # COMMAND ----------
-# 4. Verify Bronze Record Count
 total_records = spark.table("bronze_social_media_raw").count()
-print(f"📊 Total Records in 'bronze_social_media_raw': {total_records:,}")
+print(f"Total rows in bronze_social_media_raw: {total_records:,}")
 
 # COMMAND ----------
-# 5. Preview Raw Bronze Records
 display(spark.table("bronze_social_media_raw").orderBy(col("_ingest_timestamp").desc()).limit(10))
